@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.DS_Store
+build/
+dist/
+*.spec
+icon_work/
+icon*.iconset/
+翻译工具.app/
+翻译工具.zip
