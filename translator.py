@@ -78,7 +78,7 @@ HELP_TEXT = """翻译工具 · 使用说明
 · 在输入框输入文字，按回车或点「翻译」即可翻译
 · 点「中 → 英」可切换为「英 → 中」
 · 「粘贴」把剪贴板内容填入输入框
-· 「截图」框选屏幕区域，自动 OCR 识别中英文并翻译
+· 「截图」自动 OCR 识别中英文并翻译（有屏幕录制权限时直接框选）
 · 「复制」复制译文，「交换」把译文放回输入框并切换方向
 · 顶部黑色标题栏可拖动窗口到屏幕任意位置
 · 「● 置顶」切换是否始终浮在最上层
@@ -103,7 +103,7 @@ HELP_TEXT = """翻译工具 · 使用说明
 获取密钥：到对应平台注册账号，在 API Keys 页面创建密钥后填入。
 
 【其他使用方式】
-· 截图 OCR：首次使用需在 系统设置→隐私与安全性→屏幕录制 中允许本应用
+· 截图 OCR：若未获得屏幕录制权限，按 ⌘⇧⌃4 用系统截图到剪贴板，再点「截图」即可识别
 · 键盘快捷键：⌘C 复制、⌘V 粘贴、⌘X 剪切、⌘A 全选、⌘Z 撤销、⇧⌘Z 重做
 · ⌘E 打开长文编辑浮窗（长文本可滚动查看与编辑）
 · 生词本：查词后点「生词本」加入，保存在 ~/生词本.csv（个人目录下）
@@ -466,6 +466,33 @@ def detectDirection(text):
     if cjk >= latin and cjk > 0:
         return "zh2en"
     return "en2zh"
+
+
+def screenCaptureAllowed():
+    try:
+        import Quartz
+
+        fn = getattr(Quartz, "CGPreflightScreenCaptureAccess", None)
+        if fn is not None:
+            return bool(fn())
+    except Exception:
+        pass
+    return True
+
+
+def clipboardImageData():
+    """读取剪贴板里的截图图片，返回 (NSData, 扩展名) 或 None。"""
+    try:
+        pb = NSPasteboard.generalPasteboard()
+        if pb is None:
+            return None
+        for typ, ext in (("public.png", "png"), ("public.tiff", "tiff")):
+            data = pb.dataForType_(typ)
+            if data is not None:
+                return data, ext
+    except Exception:
+        pass
+    return None
 
 
 def doTranslate(text, sl, tl):
@@ -1223,30 +1250,50 @@ class TranslatorApp(NSObject):
             return
         if self.dockState == "hover":
             self.activateDockPanel()
+        useDirect = screenCaptureAllowed()
+        clip = None
+        if not useDirect:
+            clip = clipboardImageData()
+            if clip is None:
+                self.setOutputText(
+                    "⚠ 未获得屏幕录制权限。请按 ⌘⇧⌃4 用系统截图到剪贴板，再点「截图」识别。"
+                )
+                return
         self.screenshotting = True
         if hasattr(self, "screenshotButton") and self.screenshotButton is not None:
             self.screenshotButton.setEnabled_(False)
-        for w in (self.expandedWindow, self.settingsWindow, self.helpWindow):
-            if w is not None:
-                w.orderOut_(None)
-        self.window.orderOut_(None)
-        threading.Thread(target=self.screenshotWorker, daemon=True).start()
+        if useDirect:
+            for w in (self.expandedWindow, self.settingsWindow, self.helpWindow):
+                if w is not None:
+                    w.orderOut_(None)
+            self.window.orderOut_(None)
+        else:
+            self.setOutputText("识别中…")
+        threading.Thread(
+            target=self.screenshotWorker, args=(useDirect, clip), daemon=True
+        ).start()
 
     @objc.python_method
-    def screenshotWorker(self):
+    def screenshotWorker(self, useDirect=True, clip=None):
         tmpdir = None
         path = None
         try:
-            time.sleep(0.25)
             tmpdir = tempfile.mkdtemp(prefix="translator_shot_")
-            path = os.path.join(tmpdir, "shot.png")
-            proc = subprocess.run(
-                ["/usr/sbin/screencapture", "-i", "-x", "-t", "png", path],
-                capture_output=True,
-            )
-            if proc.returncode != 0 or not os.path.exists(path) or os.path.getsize(path) == 0:
-                self.screenshotQueue.put(("cancel", None))
-                return
+            if useDirect:
+                time.sleep(0.25)
+                path = os.path.join(tmpdir, "shot.png")
+                proc = subprocess.run(
+                    ["/usr/sbin/screencapture", "-i", "-x", "-t", "png", path],
+                    capture_output=True,
+                )
+                if proc.returncode != 0 or not os.path.exists(path) or os.path.getsize(path) == 0:
+                    self.screenshotQueue.put(("cancel", None))
+                    return
+            else:
+                data, ext = clip
+                path = os.path.join(tmpdir, "clip." + ext)
+                if not data.writeToFile_atomically_(path, True):
+                    raise RuntimeError("无法读取剪贴板图片")
             text = ocrImage(path)
             if not text:
                 self.screenshotQueue.put(("empty", None))
@@ -1278,8 +1325,11 @@ class TranslatorApp(NSObject):
             self.showWindow()
         elif status == "empty":
             self.showWindow()
+            self.setOutputText("⚠ 未识别到文字")
+        elif status == "noperm":
+            self.showWindow()
             self.setOutputText(
-                "⚠ 未识别到文字（如首次使用，请在 系统设置→隐私与安全性→屏幕录制 中允许本应用）"
+                "⚠ 未获得屏幕录制权限。请按 ⌘⇧⌃4 用系统截图到剪贴板，再点「截图」识别。"
             )
         else:
             self.showWindow()
