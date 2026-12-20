@@ -62,7 +62,7 @@ W, H = 340, 236
 
 USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
 
-NOTEBOOK_PATH = os.path.expanduser("~/Documents/生词本.csv")
+NOTEBOOK_PATH = os.path.expanduser("~/生词本.csv")
 NOTEBOOK_HEADER = ["生词", "释义", "例句"]
 
 CONFIG_PATH = os.path.expanduser("~/.translator_config.json")
@@ -96,7 +96,7 @@ HELP_TEXT = """翻译工具 · 使用说明
 【其他使用方式】
 · 键盘快捷键：⌘C 复制、⌘V 粘贴、⌘X 剪切、⌘A 全选、⌘Z 撤销、⇧⌘Z 重做
 · ⌘E 打开长文编辑浮窗（长文本可滚动查看与编辑）
-· 生词本：查词后点「生词本」加入，保存在 ~/Documents/生词本.csv
+· 生词本：查词后点「生词本」加入，保存在 ~/生词本.csv（个人目录下）
 · 单词词典：英→中方向输入单个英文单词，显示音标、词性、多义
 · 源码与构建：github.com/TianYaqi-Doedi/TranslationTool-withwordStorage
 """
