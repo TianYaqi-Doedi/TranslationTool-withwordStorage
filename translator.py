@@ -31,6 +31,8 @@ from AppKit import (
     NSButton,
     NSButtonTypeMomentaryChange,
     NSColor,
+    NSEvent,
+    NSEventMaskLeftMouseDown,
     NSFloatingWindowLevel,
     NSFont,
     NSFontAttributeName,
@@ -44,6 +46,7 @@ from AppKit import (
     NSPasteboard,
     NSPasteboardTypeString,
     NSScrollView,
+    NSScreen,
     NSSecureTextField,
     NSStatusBar,
     NSSquareStatusItemLength,
@@ -79,6 +82,9 @@ HELP_TEXT = """翻译工具 · 使用说明
 · 「复制」复制译文，「交换」把译文放回输入框并切换方向
 · 顶部黑色标题栏可拖动窗口到屏幕任意位置
 · 「● 置顶」切换是否始终浮在最上层
+· 「贴边」把面板收起为屏幕边缘的悬浮图标；把面板拖到屏幕边缘、超过一半移出屏幕时也会自动贴边
+· 贴边后，鼠标移到边缘「译」图标上会浮现完整面板；点击图标可固定为面板
+· 面板状态下再次拖到屏幕边缘超过一半，会重新变回贴边悬浮
 · 「—」隐藏窗口，点菜单栏地球图标唤回；「×」退出
 
 【接口设置】
@@ -124,6 +130,44 @@ class FloatingWindow(NSWindow):
 
     def canBecomeMainWindow(self):
         return True
+
+
+class DockTabButton(NSButton):
+    """贴边悬浮时的小图标按钮，保证应用未激活时第一次点击也能触发。"""
+
+    def acceptsFirstMouse_(self, event):
+        return True
+
+
+DOCK_TAB_THICK = 28
+DOCK_TAB_LONG = 56
+DOCK_GAP = 8
+
+
+def edgeForFrameRects(centerX, centerY, visRects):
+    """center 越出最近屏幕边缘（即窗口超过一半移出屏幕）时返回 (edge, index)。"""
+    bestIndex = None
+    bestDist = None
+    for i, (minx, miny, maxx, maxy) in enumerate(visRects):
+        dx = max(minx - centerX, 0.0, centerX - maxx)
+        dy = max(miny - centerY, 0.0, centerY - maxy)
+        dist = dx * dx + dy * dy
+        if bestDist is None or dist < bestDist:
+            bestDist = dist
+            bestIndex = i
+    if bestIndex is None:
+        return None
+    minx, miny, maxx, maxy = visRects[bestIndex]
+    overs = (
+        ("left", minx - centerX),
+        ("right", centerX - maxx),
+        ("bottom", miny - centerY),
+        ("top", centerY - maxy),
+    )
+    edge, val = max(overs, key=lambda pair: pair[1])
+    if val > 0.0:
+        return edge, bestIndex
+    return None
 
 
 def youdaoTranslate(text, sl, tl):
@@ -466,11 +510,24 @@ class TranslatorApp(NSObject):
         self.helpWindow = None
         self.screenshotting = False
         self.screenshotQueue = queue.Queue()
+        self.dockWindow = None
+        self.dockTabButton = None
+        self.dockState = "normal"
+        self.dockEdge = None
+        self.dockAnchor = 0.0
+        self.dockVisibleFrame = None
+        self.dockFrame = None
+        self.dockHoverArmed = False
+        self.dockHoverDeadline = 0.0
+        self.lastWindowOrigin = None
+        self.dockDragActive = False
+        self.eventMonitor = None
 
         NSApp.setActivationPolicy_(NSApplicationActivationPolicyAccessory)
         self.buildMainMenu()
         self.buildStatusItem()
         self.buildWindow()
+        self.installLocalMouseMonitor()
         self.pollTimer = NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
             0.1, self, "pollQueue:", None, True
         )
@@ -558,7 +615,14 @@ class TranslatorApp(NSObject):
 
     def statusClicked_(self, sender):
         if self.window.isVisible():
+            if self.dockWindow is not None:
+                self.dockWindow.orderOut_(None)
             self.window.orderOut_(None)
+            self.dockState = "normal"
+            self.dockHoverDeadline = 0.0
+            self.dockHoverArmed = False
+        elif self.dockState == "docked":
+            self.activateDockPanel()
         else:
             self.showWindow()
 
@@ -594,6 +658,8 @@ class TranslatorApp(NSObject):
         self.buildTitleBar(root)
         self.buildBody(root)
         self.positionWindow()
+        f = self.window.frame()
+        self.lastWindowOrigin = (f.origin.x, f.origin.y)
 
     @objc.python_method
     def positionWindow(self):
@@ -612,25 +678,27 @@ class TranslatorApp(NSObject):
         bar.layer().setBackgroundColor_(NSColor.blackColor().CGColor())
         root.addSubview_(bar)
 
-        title = NSTextField.alloc().initWithFrame_(NSMakeRect(12, 8, 76, 16))
+        title = NSTextField.alloc().initWithFrame_(NSMakeRect(10, 8, 54, 16))
         title.setStringValue_("中英翻译")
         title.setEditable_(False)
         title.setSelectable_(False)
         title.setBordered_(False)
         title.setDrawsBackground_(False)
         title.setTextColor_(NSColor.whiteColor())
-        title.setFont_(NSFont.boldSystemFontOfSize_(12))
+        title.setFont_(NSFont.boldSystemFontOfSize_(11))
         bar.addSubview_(title)
 
-        self.helpButton = self.barButton("?", NSMakeRect(92, 4, 24, 24), "helpTapped:")
-        self.settingsButton = self.barButton("设置", NSMakeRect(120, 4, 44, 24), "settingsTapped:")
-        self.expandButton = self.barButton("展开", NSMakeRect(168, 4, 44, 24), "toggleExpandedWindow:")
-        self.pinButton = self.barButton("● 置顶", NSMakeRect(216, 4, 60, 24), "pinTapped:")
-        self.hideButton = self.barButton("—", NSMakeRect(282, 4, 24, 24), "hideTapped:")
-        self.closeButton = self.barButton("×", NSMakeRect(310, 4, 24, 24), "quitTapped:")
+        self.helpButton = self.barButton("?", NSMakeRect(64, 4, 24, 24), "helpTapped:")
+        self.settingsButton = self.barButton("设置", NSMakeRect(90, 4, 38, 24), "settingsTapped:")
+        self.expandButton = self.barButton("展开", NSMakeRect(130, 4, 38, 24), "toggleExpandedWindow:")
+        self.dockButton = self.barButton("贴边", NSMakeRect(170, 4, 38, 24), "dockTapped:")
+        self.pinButton = self.barButton("● 置顶", NSMakeRect(212, 4, 56, 24), "pinTapped:")
+        self.hideButton = self.barButton("—", NSMakeRect(274, 4, 24, 24), "hideTapped:")
+        self.closeButton = self.barButton("×", NSMakeRect(304, 4, 24, 24), "quitTapped:")
         bar.addSubview_(self.helpButton)
         bar.addSubview_(self.settingsButton)
         bar.addSubview_(self.expandButton)
+        bar.addSubview_(self.dockButton)
         bar.addSubview_(self.pinButton)
         bar.addSubview_(self.hideButton)
         bar.addSubview_(self.closeButton)
@@ -775,11 +843,16 @@ class TranslatorApp(NSObject):
 
     def pinTapped_(self, sender):
         self.pinned = not self.pinned
-        self.window.setLevel_(NSFloatingWindowLevel if self.pinned else NSNormalWindowLevel)
+        self.applyPinLevel()
         self.setBarTitle(self.pinButton, "● 置顶" if self.pinned else "○ 置顶", 11)
 
     def hideTapped_(self, sender):
+        if self.dockWindow is not None:
+            self.dockWindow.orderOut_(None)
         self.window.orderOut_(None)
+        self.dockState = "normal"
+        self.dockHoverDeadline = 0.0
+        self.dockHoverArmed = False
 
     def quitTapped_(self, sender):
         NSApp.terminate_(None)
@@ -825,11 +898,331 @@ class TranslatorApp(NSObject):
         )
         self.outputView.setString_(message)
 
+    # ---- 贴边悬浮 ----
+
+    @objc.python_method
+    def applyPinLevel(self):
+        if self.dockState == "hover":
+            self.window.setLevel_(NSFloatingWindowLevel)
+        else:
+            self.window.setLevel_(NSFloatingWindowLevel if self.pinned else NSNormalWindowLevel)
+
+    @objc.python_method
+    def installLocalMouseMonitor(self):
+        try:
+            self.eventMonitor = NSEvent.addLocalMonitorForEventsMatchingMask_handler_(
+                NSEventMaskLeftMouseDown, self.localMouseDownHandler
+            )
+        except Exception:
+            self.eventMonitor = None
+
+    @objc.python_method
+    def localMouseDownHandler(self, event):
+        try:
+            if self.dockState == "hover" and event.window() is self.window:
+                self.activateDockPanel()
+        except Exception:
+            pass
+        return event
+
+    @objc.python_method
+    def edgeForFrame(self, frame):
+        screens = NSScreen.screens() or []
+        vises = []
+        rects = []
+        for screen in screens:
+            try:
+                vis = screen.visibleFrame()
+            except Exception:
+                continue
+            minx = vis.origin.x
+            miny = vis.origin.y
+            maxx = minx + vis.size.width
+            maxy = miny + vis.size.height
+            rects.append((minx, miny, maxx, maxy))
+            vises.append(vis)
+        if not rects:
+            return None
+        cx = frame.origin.x + frame.size.width / 2.0
+        cy = frame.origin.y + frame.size.height / 2.0
+        result = edgeForFrameRects(cx, cy, rects)
+        if result is None:
+            return None
+        edge, index = result
+        return edge, vises[index]
+
+    @objc.python_method
+    def nearestEdgeForFrame(self, frame, vis):
+        minx = vis.origin.x
+        miny = vis.origin.y
+        maxx = minx + vis.size.width
+        maxy = miny + vis.size.height
+        cx = frame.origin.x + frame.size.width / 2.0
+        cy = frame.origin.y + frame.size.height / 2.0
+        dists = (
+            ("left", abs(cx - minx)),
+            ("right", abs(maxx - cx)),
+            ("bottom", abs(cy - miny)),
+            ("top", abs(maxy - cy)),
+        )
+        return min(dists, key=lambda pair: pair[1])[0]
+
+    @objc.python_method
+    def ensureDockWindow(self):
+        if self.dockWindow is not None:
+            return
+        win = FloatingWindow.alloc().initWithContentRect_styleMask_backing_defer_(
+            ((0, 0), (DOCK_TAB_THICK, DOCK_TAB_LONG)),
+            NSWindowStyleMaskBorderless,
+            NSBackingStoreBuffered,
+            False,
+        )
+        win.setBackgroundColor_(NSColor.clearColor())
+        win.setOpaque_(False)
+        win.setHasShadow_(True)
+        win.setLevel_(NSFloatingWindowLevel)
+        win.setCollectionBehavior_(
+            NSWindowCollectionBehaviorCanJoinAllSpaces
+            | NSWindowCollectionBehaviorFullScreenAuxiliary
+        )
+        win.setReleasedWhenClosed_(False)
+        win.setTitle_("翻译工具")
+        button = DockTabButton.alloc().initWithFrame_(
+            NSMakeRect(0, 0, DOCK_TAB_THICK, DOCK_TAB_LONG)
+        )
+        button.setBordered_(False)
+        button.setButtonType_(NSButtonTypeMomentaryChange)
+        button.setWantsLayer_(True)
+        button.layer().setBackgroundColor_(NSColor.blackColor().CGColor())
+        button.layer().setCornerRadius_(10.0)
+        button.layer().setBorderWidth_(1.0)
+        button.layer().setBorderColor_(NSColor.whiteColor().CGColor())
+        attrs = {
+            NSForegroundColorAttributeName: NSColor.whiteColor(),
+            NSFontAttributeName: NSFont.boldSystemFontOfSize_(14),
+        }
+        button.setAttributedTitle_(
+            NSAttributedString.alloc().initWithString_attributes_("译", attrs)
+        )
+        button.setTarget_(self)
+        button.setAction_("dockTabClicked:")
+        win.setContentView_(button)
+        self.dockWindow = win
+        self.dockTabButton = button
+
+    @objc.python_method
+    def positionDockTab(self):
+        if self.dockWindow is None or self.dockVisibleFrame is None:
+            return
+        vis = self.dockVisibleFrame
+        minx = vis.origin.x
+        miny = vis.origin.y
+        maxx = minx + vis.size.width
+        maxy = miny + vis.size.height
+        if self.dockEdge in ("left", "right"):
+            w, h = DOCK_TAB_THICK, DOCK_TAB_LONG
+        else:
+            w, h = DOCK_TAB_LONG, DOCK_TAB_THICK
+        if self.dockEdge == "left":
+            x = minx + 2.0
+            y = self.dockAnchor - h / 2.0
+        elif self.dockEdge == "right":
+            x = maxx - w - 2.0
+            y = self.dockAnchor - h / 2.0
+        elif self.dockEdge == "bottom":
+            x = self.dockAnchor - w / 2.0
+            y = miny + 2.0
+        else:
+            x = self.dockAnchor - w / 2.0
+            y = maxy - h - 2.0
+        x = max(minx + 4.0, min(maxx - w - 4.0, x))
+        y = max(miny + 4.0, min(maxy - h - 4.0, y))
+        self.dockWindow.setFrame_display_(NSMakeRect(x, y, w, h), True)
+        if self.dockTabButton is not None:
+            self.dockTabButton.setFrame_(NSMakeRect(0, 0, w, h))
+        self.dockFrame = (x, y, w, h)
+
+    @objc.python_method
+    def dockPanelOrigin(self):
+        vis = self.dockVisibleFrame
+        if vis is None:
+            return (0.0, 0.0)
+        minx = vis.origin.x
+        miny = vis.origin.y
+        maxx = minx + vis.size.width
+        maxy = miny + vis.size.height
+        if self.dockEdge == "left":
+            x = minx + DOCK_TAB_THICK + DOCK_GAP
+            y = self.dockAnchor - H / 2.0
+        elif self.dockEdge == "right":
+            x = maxx - DOCK_TAB_THICK - DOCK_GAP - W
+            y = self.dockAnchor - H / 2.0
+        elif self.dockEdge == "bottom":
+            x = self.dockAnchor - W / 2.0
+            y = miny + DOCK_TAB_THICK + DOCK_GAP
+        else:
+            x = self.dockAnchor - W / 2.0
+            y = maxy - DOCK_TAB_THICK - DOCK_GAP - H
+        x = max(minx + 2.0, min(maxx - W - 2.0, x))
+        y = max(miny + 2.0, min(maxy - H - 2.0, y))
+        return (x, y)
+
+    @objc.python_method
+    def dockPanelAtEdge(self, edge, frame, visFrame):
+        self.ensureDockWindow()
+        self.dockEdge = edge
+        self.dockVisibleFrame = visFrame
+        cx = frame.origin.x + frame.size.width / 2.0
+        cy = frame.origin.y + frame.size.height / 2.0
+        self.dockAnchor = cy if edge in ("left", "right") else cx
+        self.positionDockTab()
+        self.dockWindow.orderFrontRegardless()
+        for w in (self.expandedWindow, self.settingsWindow, self.helpWindow):
+            if w is not None:
+                w.orderOut_(None)
+        self.window.orderOut_(None)
+        self.window.setLevel_(NSFloatingWindowLevel if self.pinned else NSNormalWindowLevel)
+        self.dockState = "docked"
+        self.dockHoverArmed = False
+        self.dockHoverDeadline = 0.0
+        self.dockDragActive = False
+        self.lastWindowOrigin = None
+
+    def dockTapped_(self, sender):
+        if self.dockState == "hover":
+            self.collapseDockPreview()
+            return
+        if self.dockState != "normal" or not self.window.isVisible():
+            return
+        frame = self.window.frame()
+        screen = self.window.screen() or NSScreen.mainScreen()
+        if screen is None:
+            return
+        vis = screen.visibleFrame()
+        edge = self.nearestEdgeForFrame(frame, vis)
+        self.dockPanelAtEdge(edge, frame, vis)
+
+    @objc.python_method
+    def showDockPreview(self, activate=False):
+        if self.dockState != "docked":
+            return
+        origin = self.dockPanelOrigin()
+        self.window.setFrameOrigin_(origin)
+        self.lastWindowOrigin = (origin[0], origin[1])
+        self.window.setLevel_(NSFloatingWindowLevel)
+        self.dockState = "hover"
+        self.dockHoverDeadline = 0.0
+        if activate:
+            NSApp.activateIgnoringOtherApps_(True)
+            self.window.makeKeyAndOrderFront_(None)
+            self.window.makeFirstResponder_(self.inputField)
+        else:
+            self.window.orderFrontRegardless()
+
+    @objc.python_method
+    def collapseDockPreview(self):
+        if self.dockState != "hover":
+            return
+        self.window.orderOut_(None)
+        self.applyPinLevel()
+        self.dockState = "docked"
+        self.dockHoverDeadline = 0.0
+        self.dockHoverArmed = False
+        self.lastWindowOrigin = None
+        if self.dockWindow is not None:
+            self.dockWindow.orderFrontRegardless()
+
+    @objc.python_method
+    def activateDockPanel(self):
+        if self.dockState == "docked":
+            self.showDockPreview(activate=False)
+        if self.dockState != "hover":
+            return
+        self.dockState = "normal"
+        if self.dockWindow is not None:
+            self.dockWindow.orderOut_(None)
+        self.applyPinLevel()
+        frame = self.window.frame()
+        self.lastWindowOrigin = (frame.origin.x, frame.origin.y)
+        NSApp.activateIgnoringOtherApps_(True)
+        self.window.makeKeyAndOrderFront_(None)
+        self.window.makeFirstResponder_(self.inputField)
+
+    def dockTabClicked_(self, sender):
+        self.activateDockPanel()
+
+    @objc.python_method
+    def checkDockDrag(self):
+        if self.dockState != "normal" or not self.window.isVisible() or self.screenshotting:
+            return
+        frame = self.window.frame()
+        ox = frame.origin.x
+        oy = frame.origin.y
+        if self.lastWindowOrigin is None:
+            self.lastWindowOrigin = (ox, oy)
+            return
+        moved = (
+            abs(ox - self.lastWindowOrigin[0]) > 0.5
+            or abs(oy - self.lastWindowOrigin[1]) > 0.5
+        )
+        pressed = bool(NSEvent.pressedMouseButtons() & 1)
+        if moved:
+            self.lastWindowOrigin = (ox, oy)
+            if pressed:
+                self.dockDragActive = True
+                return
+            self.dockDragActive = False
+            info = self.edgeForFrame(frame)
+            if info is not None:
+                edge, vis = info
+                self.dockPanelAtEdge(edge, frame, vis)
+            return
+        if self.dockDragActive and not pressed:
+            self.dockDragActive = False
+            info = self.edgeForFrame(frame)
+            if info is not None:
+                edge, vis = info
+                self.dockPanelAtEdge(edge, frame, vis)
+
+    @objc.python_method
+    def checkDockHover(self):
+        if self.dockWindow is None or self.dockState not in ("docked", "hover"):
+            return
+        try:
+            point = NSEvent.mouseLocation()
+        except Exception:
+            return
+
+        def inside(rect):
+            return (
+                rect.origin.x <= point.x <= rect.origin.x + rect.size.width
+                and rect.origin.y <= point.y <= rect.origin.y + rect.size.height
+            )
+
+        inTab = inside(self.dockWindow.frame())
+        if self.dockState == "docked":
+            if not inTab:
+                self.dockHoverArmed = True
+            elif self.dockHoverArmed:
+                self.showDockPreview(activate=False)
+            return
+        inPanel = self.window.isVisible() and inside(self.window.frame())
+        if inTab or inPanel:
+            self.dockHoverDeadline = 0.0
+            return
+        now = time.time()
+        if self.dockHoverDeadline == 0.0:
+            self.dockHoverDeadline = now + 0.35
+        elif now >= self.dockHoverDeadline:
+            self.collapseDockPreview()
+
     # ---- 截图 OCR ----
 
     def screenshotTapped_(self, sender):
         if self.screenshotting:
             return
+        if self.dockState == "hover":
+            self.activateDockPanel()
         self.screenshotting = True
         if hasattr(self, "screenshotButton") and self.screenshotButton is not None:
             self.screenshotButton.setEnabled_(False)
@@ -944,6 +1337,14 @@ class TranslatorApp(NSObject):
                 shotStatus, shotPayload = self.screenshotQueue.get_nowait()
                 self.handleScreenshotResult(shotStatus, shotPayload)
         except queue.Empty:
+            pass
+        try:
+            self.checkDockDrag()
+        except Exception:
+            pass
+        try:
+            self.checkDockHover()
+        except Exception:
             pass
 
     @objc.python_method
@@ -1360,6 +1761,15 @@ class TranslatorApp(NSObject):
 
     @objc.python_method
     def showWindow(self):
+        if self.dockState == "docked":
+            self.activateDockPanel()
+            return
+        self.dockState = "normal"
+        if self.dockWindow is not None:
+            self.dockWindow.orderOut_(None)
+        self.applyPinLevel()
+        frame = self.window.frame()
+        self.lastWindowOrigin = (frame.origin.x, frame.origin.y)
         NSApp.activateIgnoringOtherApps_(True)
         self.window.makeKeyAndOrderFront_(None)
         self.window.makeFirstResponder_(self.inputField)
