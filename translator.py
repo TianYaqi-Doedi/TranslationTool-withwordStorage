@@ -67,6 +67,40 @@ NOTEBOOK_HEADER = ["生词", "释义", "例句"]
 
 CONFIG_PATH = os.path.expanduser("~/.translator_config.json")
 
+HELP_TEXT = """翻译工具 · 使用说明
+
+【使用方法】
+· 在输入框输入文字，按回车或点「翻译」即可翻译
+· 点「中 → 英」可切换为「英 → 中」
+· 「粘贴」把剪贴板内容填入输入框
+· 「复制」复制译文，「交换」把译文放回输入框并切换方向
+· 顶部黑色标题栏可拖动窗口到屏幕任意位置
+· 「● 置顶」切换是否始终浮在最上层
+· 「—」隐藏窗口，点菜单栏地球图标唤回；「×」退出
+
+【接口设置】
+· 点标题栏「设置」（或按 ⌘,）打开设置面板
+· 勾选「使用 AI 翻译」，填写 API 地址、API Key、模型名称
+· 点「测试」验证连接，点「保存」生效
+· 配置保存在本地 ~/.translator_config.json，不会上传到公开仓库
+
+【API 接入】
+本工具支持所有 OpenAI 兼容接口，常见示例：
+· OpenAI：https://api.openai.com/v1（模型 gpt-4o-mini）
+· DeepSeek：https://api.deepseek.com/v1（模型 deepseek-chat）
+· Kimi（月之暗面）：https://api.moonshot.cn/v1（模型 moonshot-v1-8k）
+· 智谱 GLM：https://open.bigmodel.cn/api/paas/v4（模型 glm-4-flash）
+· 通义千问：https://dashscope.aliyuncs.com/compatible-mode/v1
+获取密钥：到对应平台注册账号，在 API Keys 页面创建密钥后填入。
+
+【其他使用方式】
+· 键盘快捷键：⌘C 复制、⌘V 粘贴、⌘X 剪切、⌘A 全选、⌘Z 撤销、⇧⌘Z 重做
+· ⌘E 打开长文编辑浮窗（长文本可滚动查看与编辑）
+· 生词本：查词后点「生词本」加入，保存在 ~/Documents/生词本.csv
+· 单词词典：英→中方向输入单个英文单词，显示音标、词性、多义
+· 源码与构建：github.com/TianYaqi-Doedi/TranslationTool-withwordStorage
+"""
+
 
 class DraggableView(NSView):
     """支持背景拖动、坐标从顶部开始的视图。"""
@@ -394,6 +428,7 @@ class TranslatorApp(NSObject):
         self.expandedInputView = None
         self.expandedOutputView = None
         self.settingsWindow = None
+        self.helpWindow = None
 
         NSApp.setActivationPolicy_(NSApplicationActivationPolicyAccessory)
         self.buildMainMenu()
@@ -452,6 +487,12 @@ class TranslatorApp(NSObject):
         )
         settingsItem.setTarget_(self)
         appMenu.addItem_(settingsItem)
+
+        helpItem = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+            "使用说明…", "helpTapped:", "?"
+        )
+        helpItem.setTarget_(self)
+        appMenu.addItem_(helpItem)
 
         expandItem = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
             "展开长文编辑", "toggleExpandedWindow:", "e"
@@ -534,7 +575,7 @@ class TranslatorApp(NSObject):
         bar.layer().setBackgroundColor_(NSColor.blackColor().CGColor())
         root.addSubview_(bar)
 
-        title = NSTextField.alloc().initWithFrame_(NSMakeRect(12, 8, 88, 16))
+        title = NSTextField.alloc().initWithFrame_(NSMakeRect(12, 8, 76, 16))
         title.setStringValue_("中英翻译")
         title.setEditable_(False)
         title.setSelectable_(False)
@@ -544,11 +585,13 @@ class TranslatorApp(NSObject):
         title.setFont_(NSFont.boldSystemFontOfSize_(12))
         bar.addSubview_(title)
 
-        self.settingsButton = self.barButton("设置", NSMakeRect(104, 4, 44, 24), "settingsTapped:")
-        self.expandButton = self.barButton("展开", NSMakeRect(154, 4, 52, 24), "toggleExpandedWindow:")
-        self.pinButton = self.barButton("● 置顶", NSMakeRect(210, 4, 66, 24), "pinTapped:")
-        self.hideButton = self.barButton("—", NSMakeRect(286, 4, 24, 24), "hideTapped:")
-        self.closeButton = self.barButton("×", NSMakeRect(312, 4, 24, 24), "quitTapped:")
+        self.helpButton = self.barButton("?", NSMakeRect(92, 4, 24, 24), "helpTapped:")
+        self.settingsButton = self.barButton("设置", NSMakeRect(120, 4, 44, 24), "settingsTapped:")
+        self.expandButton = self.barButton("展开", NSMakeRect(168, 4, 44, 24), "toggleExpandedWindow:")
+        self.pinButton = self.barButton("● 置顶", NSMakeRect(216, 4, 60, 24), "pinTapped:")
+        self.hideButton = self.barButton("—", NSMakeRect(282, 4, 24, 24), "hideTapped:")
+        self.closeButton = self.barButton("×", NSMakeRect(310, 4, 24, 24), "quitTapped:")
+        bar.addSubview_(self.helpButton)
         bar.addSubview_(self.settingsButton)
         bar.addSubview_(self.expandButton)
         bar.addSubview_(self.pinButton)
@@ -1129,6 +1172,71 @@ class TranslatorApp(NSObject):
 
     def settingsTestDone_(self, message):
         self.settingsStatusLabel.setStringValue_(message)
+
+    # ---- 使用说明 ----
+
+    @objc.python_method
+    def buildHelpWindow(self):
+        w, h = 460, 440
+        win = FloatingWindow.alloc().initWithContentRect_styleMask_backing_defer_(
+            ((0, 0), (w, h)), NSWindowStyleMaskBorderless, NSBackingStoreBuffered, False
+        )
+        win.setBackgroundColor_(NSColor.clearColor())
+        win.setOpaque_(False)
+        win.setHasShadow_(True)
+        win.setLevel_(NSFloatingWindowLevel)
+        win.setMovableByWindowBackground_(True)
+        win.setCollectionBehavior_(
+            NSWindowCollectionBehaviorCanJoinAllSpaces
+            | NSWindowCollectionBehaviorFullScreenAuxiliary
+        )
+        win.setReleasedWhenClosed_(False)
+        win.setTitle_("使用说明")
+
+        root = DraggableView.alloc().initWithFrame_(NSMakeRect(0, 0, w, h))
+        root.setWantsLayer_(True)
+        root.layer().setBackgroundColor_(NSColor.whiteColor().CGColor())
+        root.layer().setCornerRadius_(12.0)
+        root.layer().setMasksToBounds_(True)
+        root.layer().setBorderWidth_(1.0)
+        root.layer().setBorderColor_(NSColor.blackColor().CGColor())
+        win.setContentView_(root)
+
+        bar = DraggableView.alloc().initWithFrame_(NSMakeRect(0, 0, w, 32))
+        bar.setWantsLayer_(True)
+        bar.layer().setBackgroundColor_(NSColor.blackColor().CGColor())
+        root.addSubview_(bar)
+
+        title = NSTextField.alloc().initWithFrame_(NSMakeRect(12, 8, 220, 16))
+        title.setStringValue_("使用说明")
+        title.setEditable_(False)
+        title.setSelectable_(False)
+        title.setBordered_(False)
+        title.setDrawsBackground_(False)
+        title.setTextColor_(NSColor.whiteColor())
+        title.setFont_(NSFont.boldSystemFontOfSize_(12))
+        bar.addSubview_(title)
+
+        closeButton = self.barButton("×", NSMakeRect(w - 28, 4, 24, 24), "helpCloseTapped:")
+        bar.addSubview_(closeButton)
+
+        self.helpTextView = self.makeExpandedTextView(root, 10, 42, w - 20, h - 52, False)
+        self.helpTextView.setString_(HELP_TEXT)
+
+        self.helpWindow = win
+
+    def helpTapped_(self, sender):
+        if self.helpWindow is None:
+            self.buildHelpWindow()
+        if self.helpWindow.isVisible():
+            self.helpWindow.orderOut_(None)
+        else:
+            NSApp.activateIgnoringOtherApps_(True)
+            self.helpWindow.makeKeyAndOrderFront_(None)
+
+    def helpCloseTapped_(self, sender):
+        if self.helpWindow is not None:
+            self.helpWindow.orderOut_(None)
 
     # ---- 显示/隐藏 ----
 
