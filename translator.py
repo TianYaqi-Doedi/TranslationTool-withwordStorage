@@ -6,6 +6,7 @@
 使用 PyObjC 调用原生 AppKit 界面，菜单栏显示地球图标，点击即可显示/隐藏窗口。
 """
 
+import concurrent.futures
 import csv
 import json
 import os
@@ -223,15 +224,32 @@ def freeDictionaryStructured(word):
     return {"phonetic": phonetic, "senses": senses, "example": example}
 
 
-def lookUpEnglishWordStructured(word):
-    for fn in (youdaoDictStructured, freeDictionaryStructured):
-        try:
-            result = fn(word)
+def firstSuccess(functions, *args, timeout=12):
+    """并发调用多个翻译源，返回第一个非空结果；全部失败返回 None。"""
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=len(functions))
+    futures = [pool.submit(fn, *args) for fn in functions]
+    try:
+        for fut in concurrent.futures.as_completed(futures, timeout=timeout):
+            try:
+                result = fut.result()
+            except Exception:
+                continue
             if result:
-                result["word"] = word
                 return result
-        except Exception:
-            continue
+        return None
+    except TimeoutError:
+        return None
+    finally:
+        for f in futures:
+            f.cancel()
+        pool.shutdown(wait=False)
+
+
+def lookUpEnglishWordStructured(word):
+    result = firstSuccess((youdaoDictStructured, freeDictionaryStructured), word, timeout=12)
+    if result:
+        result["word"] = word
+        return result
     return None
 
 
@@ -274,13 +292,16 @@ def appendToNotebook(word, definition, example="", path=NOTEBOOK_PATH):
 
 
 def doTranslate(text, sl, tl):
-    lastError = None
-    for fn in (youdaoTranslate, googleTranslate, sogouTranslate, myMemoryTranslate):
-        try:
-            return fn(text, sl, tl)
-        except Exception as exc:  # noqa: BLE001
-            lastError = exc
-    raise RuntimeError("translation failed") from lastError
+    result = firstSuccess(
+        (youdaoTranslate, googleTranslate, sogouTranslate, myMemoryTranslate),
+        text,
+        sl,
+        tl,
+        timeout=12,
+    )
+    if result is None:
+        raise RuntimeError("translation failed: all providers failed or timed out")
+    return result
 
 
 class TranslatorApp(NSObject):
