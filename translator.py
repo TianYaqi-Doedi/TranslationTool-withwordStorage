@@ -42,6 +42,7 @@ from AppKit import (
     NSPasteboard,
     NSPasteboardTypeString,
     NSScrollView,
+    NSSecureTextField,
     NSStatusBar,
     NSSquareStatusItemLength,
     NSTextField,
@@ -63,6 +64,8 @@ USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36
 
 NOTEBOOK_PATH = os.path.expanduser("~/Documents/生词本.csv")
 NOTEBOOK_HEADER = ["生词", "释义", "例句"]
+
+CONFIG_PATH = os.path.expanduser("~/.translator_config.json")
 
 
 class DraggableView(NSView):
@@ -291,7 +294,76 @@ def appendToNotebook(word, definition, example="", path=NOTEBOOK_PATH):
         return f"⚠ 写入生词本失败：{exc}"
 
 
+def loadConfig():
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+
+def saveConfig(cfg):
+    try:
+        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        return True
+    except Exception:
+        return False
+
+
+def getAIConfig():
+    cfg = loadConfig()
+    if cfg.get("enabled") and cfg.get("api_key") and cfg.get("base_url"):
+        return cfg
+    return None
+
+
+def aiTranslate(text, sl, tl, cfg):
+    """调用 OpenAI 兼容的 chat/completions 接口做翻译。"""
+    base = (cfg.get("base_url") or "").rstrip("/")
+    url = base + "/chat/completions"
+    target = "英语" if tl == "en" else "中文"
+    system = (
+        f"你是一名专业翻译。请把用户提供的文本翻译成{target}，"
+        "只输出译文本身，不要任何解释、注释、引号或额外内容。"
+    )
+    payload = {
+        "model": cfg.get("model") or "gpt-4o-mini",
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": text},
+        ],
+        "temperature": 0.2,
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": "Bearer " + (cfg.get("api_key") or ""),
+            "Content-Type": "application/json",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
+    content = (content or "").strip()
+    if not content:
+        raise RuntimeError("ai empty result")
+    return content
+
+
 def doTranslate(text, sl, tl):
+    ai_cfg = getAIConfig()
+    if ai_cfg:
+        try:
+            result = aiTranslate(text, sl, tl, ai_cfg)
+            if result:
+                return result
+        except Exception:
+            pass
     result = firstSuccess(
         (youdaoTranslate, googleTranslate, sogouTranslate, myMemoryTranslate),
         text,
@@ -321,6 +393,7 @@ class TranslatorApp(NSObject):
         self.expandedWindow = None
         self.expandedInputView = None
         self.expandedOutputView = None
+        self.settingsWindow = None
 
         NSApp.setActivationPolicy_(NSApplicationActivationPolicyAccessory)
         self.buildMainMenu()
@@ -373,6 +446,12 @@ class TranslatorApp(NSObject):
         )
         quitItem.setTarget_(NSApp)
         appMenu.addItem_(quitItem)
+
+        settingsItem = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+            "设置…", "settingsTapped:", ","
+        )
+        settingsItem.setTarget_(self)
+        appMenu.addItem_(settingsItem)
 
         expandItem = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
             "展开长文编辑", "toggleExpandedWindow:", "e"
@@ -455,7 +534,7 @@ class TranslatorApp(NSObject):
         bar.layer().setBackgroundColor_(NSColor.blackColor().CGColor())
         root.addSubview_(bar)
 
-        title = NSTextField.alloc().initWithFrame_(NSMakeRect(12, 8, 120, 16))
+        title = NSTextField.alloc().initWithFrame_(NSMakeRect(12, 8, 88, 16))
         title.setStringValue_("中英翻译")
         title.setEditable_(False)
         title.setSelectable_(False)
@@ -465,10 +544,12 @@ class TranslatorApp(NSObject):
         title.setFont_(NSFont.boldSystemFontOfSize_(12))
         bar.addSubview_(title)
 
-        self.expandButton = self.barButton("展开", NSMakeRect(146, 4, 56, 24), "toggleExpandedWindow:")
+        self.settingsButton = self.barButton("设置", NSMakeRect(104, 4, 44, 24), "settingsTapped:")
+        self.expandButton = self.barButton("展开", NSMakeRect(154, 4, 52, 24), "toggleExpandedWindow:")
         self.pinButton = self.barButton("● 置顶", NSMakeRect(210, 4, 66, 24), "pinTapped:")
         self.hideButton = self.barButton("—", NSMakeRect(286, 4, 24, 24), "hideTapped:")
         self.closeButton = self.barButton("×", NSMakeRect(312, 4, 24, 24), "quitTapped:")
+        bar.addSubview_(self.settingsButton)
         bar.addSubview_(self.expandButton)
         bar.addSubview_(self.pinButton)
         bar.addSubview_(self.hideButton)
@@ -671,7 +752,7 @@ class TranslatorApp(NSObject):
         sl, tl = ("zh-CN", "en") if self.direction == "zh2en" else ("en", "zh-CN")
         self.translateSeq += 1
         seq = self.translateSeq
-        self.translateDeadline = time.time() + 25
+        self.translateDeadline = time.time() + 40
         self.setTranslating(True)
         self.setOutputText("翻译中…")
         threading.Thread(target=self.worker, args=(seq, text, sl, tl), daemon=True).start()
@@ -883,6 +964,171 @@ class TranslatorApp(NSObject):
     def expandCloseTapped_(self, sender):
         if self.expandedWindow is not None:
             self.expandedWindow.orderOut_(None)
+
+    # ---- 设置 ----
+
+    @objc.python_method
+    def makeSettingField(self, root, x, y, w, h, secure=False):
+        box = NSView.alloc().initWithFrame_(NSMakeRect(x, y, w, h))
+        box.setWantsLayer_(True)
+        box.layer().setBorderWidth_(1.0)
+        box.layer().setBorderColor_(NSColor.blackColor().CGColor())
+        box.layer().setCornerRadius_(6.0)
+        root.addSubview_(box)
+        cls = NSSecureTextField if secure else NSTextField
+        field = cls.alloc().initWithFrame_(NSMakeRect(8, 5, w - 16, h - 10))
+        field.setBordered_(False)
+        field.setBezeled_(False)
+        field.setDrawsBackground_(False)
+        field.setFocusRingType_(1)
+        field.setFont_(NSFont.systemFontOfSize_(12))
+        field.setTextColor_(NSColor.blackColor())
+        box.addSubview_(field)
+        return field
+
+    @objc.python_method
+    def buildSettingsWindow(self):
+        w, h = 360, 282
+        win = FloatingWindow.alloc().initWithContentRect_styleMask_backing_defer_(
+            ((0, 0), (w, h)), NSWindowStyleMaskBorderless, NSBackingStoreBuffered, False
+        )
+        win.setBackgroundColor_(NSColor.clearColor())
+        win.setOpaque_(False)
+        win.setHasShadow_(True)
+        win.setLevel_(NSFloatingWindowLevel)
+        win.setMovableByWindowBackground_(True)
+        win.setCollectionBehavior_(
+            NSWindowCollectionBehaviorCanJoinAllSpaces
+            | NSWindowCollectionBehaviorFullScreenAuxiliary
+        )
+        win.setReleasedWhenClosed_(False)
+        win.setTitle_("设置")
+
+        root = DraggableView.alloc().initWithFrame_(NSMakeRect(0, 0, w, h))
+        root.setWantsLayer_(True)
+        root.layer().setBackgroundColor_(NSColor.whiteColor().CGColor())
+        root.layer().setCornerRadius_(12.0)
+        root.layer().setMasksToBounds_(True)
+        root.layer().setBorderWidth_(1.0)
+        root.layer().setBorderColor_(NSColor.blackColor().CGColor())
+        win.setContentView_(root)
+
+        bar = DraggableView.alloc().initWithFrame_(NSMakeRect(0, 0, w, 32))
+        bar.setWantsLayer_(True)
+        bar.layer().setBackgroundColor_(NSColor.blackColor().CGColor())
+        root.addSubview_(bar)
+
+        title = NSTextField.alloc().initWithFrame_(NSMakeRect(12, 8, 220, 16))
+        title.setStringValue_("翻译设置")
+        title.setEditable_(False)
+        title.setSelectable_(False)
+        title.setBordered_(False)
+        title.setDrawsBackground_(False)
+        title.setTextColor_(NSColor.whiteColor())
+        title.setFont_(NSFont.boldSystemFontOfSize_(12))
+        bar.addSubview_(title)
+
+        closeButton = self.barButton("×", NSMakeRect(w - 28, 4, 24, 24), "settingsCloseTapped:")
+        bar.addSubview_(closeButton)
+
+        self.aiEnabledCheckbox = NSButton.alloc().initWithFrame_(NSMakeRect(12, 40, 336, 24))
+        self.aiEnabledCheckbox.setButtonType_(3)  # NSButtonTypeSwitch
+        self.aiEnabledCheckbox.setTitle_("使用 AI 翻译（优先，失败自动回退免费接口）")
+        self.aiEnabledCheckbox.setFont_(NSFont.systemFontOfSize_(12))
+        root.addSubview_(self.aiEnabledCheckbox)
+
+        root.addSubview_(self.expandedLabel("API 地址（Base URL）", NSMakeRect(12, 72, 336, 16)))
+        self.baseUrlField = self.makeSettingField(root, 12, 90, 336, 26, secure=False)
+        self.baseUrlField.setPlaceholderString_("https://api.openai.com/v1")
+
+        root.addSubview_(self.expandedLabel("API Key", NSMakeRect(12, 124, 336, 16)))
+        self.apiKeyField = self.makeSettingField(root, 12, 142, 336, 26, secure=True)
+        self.apiKeyField.setPlaceholderString_("sk-...")
+
+        root.addSubview_(self.expandedLabel("模型名称", NSMakeRect(12, 176, 336, 16)))
+        self.modelField = self.makeSettingField(root, 12, 194, 336, 26, secure=False)
+        self.modelField.setPlaceholderString_("gpt-4o-mini / deepseek-chat / moonshot-v1-8k")
+
+        self.settingsStatusLabel = self.expandedLabel("", NSMakeRect(12, 226, 336, 16))
+        root.addSubview_(self.settingsStatusLabel)
+
+        self.settingsTestButton = self.outlineButton(
+            "测试", NSMakeRect(12, 246, 84, 28), "settingsTestTapped:"
+        )
+        self.settingsSaveButton = self.filledButton(
+            "保存", NSMakeRect(104, 246, 84, 28), "settingsSaveTapped:"
+        )
+        self.settingsCancelButton = self.outlineButton(
+            "取消", NSMakeRect(196, 246, 84, 28), "settingsCancelTapped:"
+        )
+        root.addSubview_(self.settingsTestButton)
+        root.addSubview_(self.settingsSaveButton)
+        root.addSubview_(self.settingsCancelButton)
+
+        self.settingsWindow = win
+
+    @objc.python_method
+    def refreshSettingsWindow(self):
+        cfg = loadConfig()
+        self.aiEnabledCheckbox.setState_(1 if cfg.get("enabled") else 0)
+        self.baseUrlField.setStringValue_(cfg.get("base_url") or "")
+        self.apiKeyField.setStringValue_(cfg.get("api_key") or "")
+        self.modelField.setStringValue_(cfg.get("model") or "")
+        self.settingsStatusLabel.setStringValue_("")
+
+    def settingsTapped_(self, sender):
+        if self.settingsWindow is None:
+            self.buildSettingsWindow()
+        if self.settingsWindow.isVisible():
+            self.settingsWindow.orderOut_(None)
+        else:
+            self.refreshSettingsWindow()
+            NSApp.activateIgnoringOtherApps_(True)
+            self.settingsWindow.makeKeyAndOrderFront_(None)
+
+    def settingsCloseTapped_(self, sender):
+        if self.settingsWindow is not None:
+            self.settingsWindow.orderOut_(None)
+
+    def settingsCancelTapped_(self, sender):
+        self.settingsCloseTapped_(None)
+
+    def settingsSaveTapped_(self, sender):
+        cfg = loadConfig()
+        cfg["enabled"] = bool(self.aiEnabledCheckbox.state())
+        cfg["base_url"] = (self.baseUrlField.stringValue() or "").strip()
+        cfg["api_key"] = (self.apiKeyField.stringValue() or "").strip()
+        cfg["model"] = (self.modelField.stringValue() or "").strip()
+        if saveConfig(cfg):
+            self.settingsStatusLabel.setStringValue_("✓ 已保存")
+            self.settingsCloseTapped_(None)
+        else:
+            self.settingsStatusLabel.setStringValue_("⚠ 保存失败，请检查目录权限")
+
+    def settingsTestTapped_(self, sender):
+        base = (self.baseUrlField.stringValue() or "").strip()
+        key = (self.apiKeyField.stringValue() or "").strip()
+        model = (self.modelField.stringValue() or "").strip() or "gpt-4o-mini"
+        if not base or not key:
+            self.settingsStatusLabel.setStringValue_("⚠ 请先填写 API 地址和 Key")
+            return
+        self.settingsStatusLabel.setStringValue_("测试中…")
+        cfg = {"base_url": base, "api_key": key, "model": model}
+        threading.Thread(target=self.settingsTestWorker, args=(cfg,), daemon=True).start()
+
+    @objc.python_method
+    def settingsTestWorker(self, cfg):
+        try:
+            result = aiTranslate("你好", "zh-CN", "en", cfg)
+            message = "✓ 连接成功，示例译文：" + result
+        except Exception as exc:
+            message = "⚠ 连接失败：" + str(exc)
+        self.performSelectorOnMainThread_withObject_waitUntilDone_(
+            "settingsTestDone:", message, False
+        )
+
+    def settingsTestDone_(self, message):
+        self.settingsStatusLabel.setStringValue_(message)
 
     # ---- 显示/隐藏 ----
 

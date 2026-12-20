@@ -10,6 +10,7 @@
 - 生词本：CSV 格式，三列 `生词,释义,例句`，自动去重
 - 键盘快捷键：⌘C / ⌘V / ⌘X / ⌘A / ⌘Z / ⇧⌘Z，⌘E 打开长文编辑浮窗，⌘Q 退出
 - 长文浮窗：原文可编辑、译文可滚动查看，支持快捷键修改
+- 设置面板：可接入 OpenAI 兼容的大模型 API（OpenAI、DeepSeek、Kimi、智谱、通义等），用自己的 Key 做句子翻译
 
 ## 生词本
 
@@ -21,8 +22,20 @@
 
 ## 翻译来源
 
-- 句子 / 短语：有道翻译（首选）→ 谷歌翻译 → 搜狗翻译 → MyMemory
+- 句子 / 短语：AI 翻译（配置后优先）→ 有道翻译 / 谷歌翻译 / 搜狗翻译 / MyMemory（并发竞争，谁先成功用谁）
 - 单词词典：有道词典（首选）→ Free Dictionary API
+
+## AI 翻译设置
+
+点主窗口标题栏的「设置」（或按 ⌘,）打开设置面板，可配置：
+
+- **API 地址（Base URL）**：OpenAI 兼容接口地址，例如 `https://api.openai.com/v1`、`https://api.deepseek.com/v1`
+- **API Key**：你的密钥
+- **模型名称**：例如 `gpt-4o-mini`、`deepseek-chat`、`moonshot-v1-8k`
+
+勾选「使用 AI 翻译」并保存后，句子翻译会优先走你配置的大模型；若配置的接口失败，会自动回退到免费接口。
+
+配置保存在本地 `~/.translator_config.json`（不会上传到仓库，请勿自行提交）。
 
 ## 系统要求
 
@@ -43,4 +56,4 @@ python3 -m PyInstaller --windowed --name Translator --icon icon.icns translator.
 
 ## 说明
 
-翻译接口均为免费公开接口，无需 API 密钥。
+免费公开翻译接口已逐渐失效 / 限流，建议在设置中接入自己的 AI API Key 以获得稳定可靠的句子翻译；单词词典仍走免费接口。
