@@ -12,7 +12,9 @@ import json
 import os
 import queue
 import re
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -73,6 +75,7 @@ HELP_TEXT = """翻译工具 · 使用说明
 · 在输入框输入文字，按回车或点「翻译」即可翻译
 · 点「中 → 英」可切换为「英 → 中」
 · 「粘贴」把剪贴板内容填入输入框
+· 「截图」框选屏幕区域，自动 OCR 识别中英文并翻译
 · 「复制」复制译文，「交换」把译文放回输入框并切换方向
 · 顶部黑色标题栏可拖动窗口到屏幕任意位置
 · 「● 置顶」切换是否始终浮在最上层
@@ -94,6 +97,7 @@ HELP_TEXT = """翻译工具 · 使用说明
 获取密钥：到对应平台注册账号，在 API Keys 页面创建密钥后填入。
 
 【其他使用方式】
+· 截图 OCR：首次使用需在 系统设置→隐私与安全性→屏幕录制 中允许本应用
 · 键盘快捷键：⌘C 复制、⌘V 粘贴、⌘X 剪切、⌘A 全选、⌘Z 撤销、⇧⌘Z 重做
 · ⌘E 打开长文编辑浮窗（长文本可滚动查看与编辑）
 · 生词本：查词后点「生词本」加入，保存在 ~/生词本.csv（个人目录下）
@@ -389,6 +393,37 @@ def aiTranslate(text, sl, tl, cfg):
     return content
 
 
+def ocrImage(path):
+    """用 macOS Vision 识别图片中的中英文文字。"""
+    from Foundation import NSURL
+    import Vision
+
+    url = NSURL.fileURLWithPath_(path)
+    request = Vision.VNRecognizeTextRequest.alloc().init()
+    request.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
+    request.setRecognitionLanguages_(["zh-Hans", "en-US"])
+    request.setUsesLanguageCorrection_(True)
+    handler = Vision.VNImageRequestHandler.alloc().initWithURL_options_(url, None)
+    ok, err = handler.performRequests_error_([request], None)
+    if not ok:
+        raise RuntimeError(f"OCR 失败：{err}")
+    lines = []
+    for obs in request.results() or []:
+        candidates = obs.topCandidates_(1)
+        if candidates and len(candidates) > 0:
+            lines.append(str(candidates[0].string()))
+    return "\n".join(lines).strip()
+
+
+def detectDirection(text):
+    """根据识别文字中中英文字符数量，判断翻译方向。"""
+    cjk = len(re.findall(r"[\u4e00-\u9fff]", text))
+    latin = len(re.findall(r"[A-Za-z]", text))
+    if cjk >= latin and cjk > 0:
+        return "zh2en"
+    return "en2zh"
+
+
 def doTranslate(text, sl, tl):
     ai_cfg = getAIConfig()
     if ai_cfg:
@@ -429,6 +464,8 @@ class TranslatorApp(NSObject):
         self.expandedOutputView = None
         self.settingsWindow = None
         self.helpWindow = None
+        self.screenshotting = False
+        self.screenshotQueue = queue.Queue()
 
         NSApp.setActivationPolicy_(NSApplicationActivationPolicyAccessory)
         self.buildMainMenu()
@@ -662,18 +699,22 @@ class TranslatorApp(NSObject):
         scroll.setDocumentView_(self.outputView)
 
         self.translateButton = self.filledButton(
-            "翻译", NSMakeRect(10, 188, 74, 30), "translateTapped:"
+            "翻译", NSMakeRect(11, 188, 58, 30), "translateTapped:"
+        )
+        self.screenshotButton = self.outlineButton(
+            "截图", NSMakeRect(76, 188, 58, 30), "screenshotTapped:"
         )
         self.copyButton = self.outlineButton(
-            "复制", NSMakeRect(92, 188, 74, 30), "copyTapped:"
+            "复制", NSMakeRect(141, 188, 58, 30), "copyTapped:"
         )
         self.swapButton = self.outlineButton(
-            "交换", NSMakeRect(174, 188, 74, 30), "swapTapped:"
+            "交换", NSMakeRect(206, 188, 58, 30), "swapTapped:"
         )
         self.notebookButton = self.outlineButton(
-            "生词本", NSMakeRect(256, 188, 74, 30), "addToNotebook:"
+            "生词本", NSMakeRect(271, 188, 58, 30), "addToNotebook:"
         )
         root.addSubview_(self.translateButton)
+        root.addSubview_(self.screenshotButton)
         root.addSubview_(self.copyButton)
         root.addSubview_(self.swapButton)
         root.addSubview_(self.notebookButton)
@@ -743,13 +784,17 @@ class TranslatorApp(NSObject):
     def quitTapped_(self, sender):
         NSApp.terminate_(None)
 
-    def directionTapped_(self, sender):
-        self.direction = "en2zh" if self.direction == "zh2en" else "zh2en"
+    @objc.python_method
+    def setDirection(self, direction):
+        self.direction = direction
         self.setBarTitle(
             self.directionButton,
-            "中 → 英" if self.direction == "zh2en" else "英 → 中",
+            "中 → 英" if direction == "zh2en" else "英 → 中",
             12,
         )
+
+    def directionTapped_(self, sender):
+        self.setDirection("en2zh" if self.direction == "zh2en" else "zh2en")
 
     def copyTapped_(self, sender):
         text = self.outputView.string().strip()
@@ -779,6 +824,73 @@ class TranslatorApp(NSObject):
             self.currentWord, self.currentDefinition, self.currentExample or ""
         )
         self.outputView.setString_(message)
+
+    # ---- 截图 OCR ----
+
+    def screenshotTapped_(self, sender):
+        if self.screenshotting:
+            return
+        self.screenshotting = True
+        if hasattr(self, "screenshotButton") and self.screenshotButton is not None:
+            self.screenshotButton.setEnabled_(False)
+        for w in (self.expandedWindow, self.settingsWindow, self.helpWindow):
+            if w is not None:
+                w.orderOut_(None)
+        self.window.orderOut_(None)
+        threading.Thread(target=self.screenshotWorker, daemon=True).start()
+
+    @objc.python_method
+    def screenshotWorker(self):
+        tmpdir = None
+        path = None
+        try:
+            time.sleep(0.25)
+            tmpdir = tempfile.mkdtemp(prefix="translator_shot_")
+            path = os.path.join(tmpdir, "shot.png")
+            proc = subprocess.run(
+                ["/usr/sbin/screencapture", "-i", "-x", "-t", "png", path],
+                capture_output=True,
+            )
+            if proc.returncode != 0 or not os.path.exists(path) or os.path.getsize(path) == 0:
+                self.screenshotQueue.put(("cancel", None))
+                return
+            text = ocrImage(path)
+            if not text:
+                self.screenshotQueue.put(("empty", None))
+            else:
+                self.screenshotQueue.put(("ok", text))
+        except Exception as exc:
+            self.screenshotQueue.put(("error", str(exc)))
+        finally:
+            try:
+                if path and os.path.exists(path):
+                    os.remove(path)
+                if tmpdir and os.path.isdir(tmpdir):
+                    os.rmdir(tmpdir)
+            except Exception:
+                pass
+
+    @objc.python_method
+    def handleScreenshotResult(self, status, payload):
+        self.screenshotting = False
+        if hasattr(self, "screenshotButton") and self.screenshotButton is not None:
+            self.screenshotButton.setEnabled_(True)
+        if status == "ok":
+            self.showWindow()
+            self.setDirection(detectDirection(payload))
+            text = " ".join(str(payload).split())
+            self.inputField.setStringValue_(text)
+            self.translateNow()
+        elif status == "cancel":
+            self.showWindow()
+        elif status == "empty":
+            self.showWindow()
+            self.setOutputText(
+                "⚠ 未识别到文字（如首次使用，请在 系统设置→隐私与安全性→屏幕录制 中允许本应用）"
+            )
+        else:
+            self.showWindow()
+            self.setOutputText("⚠ 截图失败：" + str(payload))
 
     # ---- 翻译 ----
 
@@ -827,6 +939,12 @@ class TranslatorApp(NSObject):
             self.setOutputText("⚠ 翻译超时，请检查网络后重试")
             self.setCurrentWord(None)
             self.setTranslating(False)
+        try:
+            while True:
+                shotStatus, shotPayload = self.screenshotQueue.get_nowait()
+                self.handleScreenshotResult(shotStatus, shotPayload)
+        except queue.Empty:
+            pass
 
     @objc.python_method
     def setTranslating(self, translating):

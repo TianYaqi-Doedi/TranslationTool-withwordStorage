@@ -7,6 +7,7 @@
 - 中英互译：单个英文单词走词典（音标 + 词性 + 多义），整句 / 短语走翻译
 - 悬浮窗：可拖拽到任意位置、一键置顶、一键隐藏，菜单栏地球图标随时唤回
 - 粘贴、复制、交换、加入生词本
+- 截图 OCR 翻译：点「截图」框选屏幕区域，系统自带 Vision OCR 识别中英文并自动翻译（首次使用需在 系统设置→隐私与安全性→屏幕录制 中允许本应用）
 - 生词本：CSV 格式，三列 `生词,释义,例句`，自动去重
 - 键盘快捷键：⌘C / ⌘V / ⌘X / ⌘A / ⌘Z / ⇧⌘Z，⌘E 打开长文编辑浮窗，⌘Q 退出
 - 长文浮窗：原文可编辑、译文可滚动查看，支持快捷键修改
@@ -45,11 +46,11 @@
 
 ## 从源码构建
 
-依赖 Python 3 + PyObjC，打包为独立 App 使用 PyInstaller：
+依赖 Python 3 + PyObjC（含 Vision OCR），打包为独立 App 使用 PyInstaller：
 
 ```bash
-pip install pyobjc-framework-Cocoa pyinstaller
-python3 -m PyInstaller --windowed --name Translator --icon icon.icns translator.py
+pip install pyobjc-framework-Cocoa pyobjc-framework-Vision pyinstaller
+python3 -m PyInstaller --windowed --name Translator --icon icon.icns --hidden-import Vision --hidden-import Quartz --hidden-import CoreML translator.py
 # 生成 dist/Translator.app
 ```
 
